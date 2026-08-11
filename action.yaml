@@ -109,8 +109,14 @@ runs:
             echo "✅ Tag-release completed. Image $TAG is ready in ECR."
             exit 0
           elif [[ "$status" == "completed" ]]; then
-            echo "❌ Tag-release did not succeed (conclusion: $conclusion). Aborting."
-            exit 1
+            # Deliberately not fatal. This step exists to stop the deploy racing
+            # a tag-release that is still running — not to referee its result.
+            # tag-release promotes into two registries, and a failure in the half
+            # that does not own the deploy artifact (or an unrelated step) leaves
+            # a perfectly good image in ECR. Let the registry check below be the
+            # authority: it asks the question that actually gates a deploy.
+            echo "::warning::tag-release concluded '$conclusion'; checking the registry directly. The image, not the workflow result, decides whether this tag can deploy."
+            exit 0
           fi
 
           echo "Still in progress, retrying in 30s... ($i/40)"
@@ -151,13 +157,50 @@ runs:
       id: harbor-creds
       shell: bash
       run: |
-        if [ -f /home/runner/.docker/config.json ]; then
-          HARBOR_PASSWORD=$(python3 -c "import json; c=json.load(open('/home/runner/.docker/config.json')); print(c['auths']['harbor.bisnow.cloud']['password'])")
-          echo "::add-mask::${HARBOR_PASSWORD}"
-          echo "password=${HARBOR_PASSWORD}" >> $GITHUB_OUTPUT
-        else
-          echo "::warning::No Docker config found at /home/runner/.docker/config.json"
-        fi
+        # Prefer the credential the cluster provisions over the one docker keeps.
+        #
+        # gitops-platform lands the arc-cicd robot token in the `harbor-registry-creds`
+        # secret, and the runner's init container copies it to ~/.docker/config.json.
+        # That copy is docker's working file: `docker login` (ECR, anything) rewrites
+        # it, folding the plaintext `password` into the base64 `auth` field — and a
+        # runner configured with a credential store would leave neither behind. Read
+        # the read-only secret mount first, so the value comes from the source of
+        # truth instead of whatever the last step happened to leave on disk.
+        HARBOR_PASSWORD=$(python3 - <<'PY'
+        import base64, json, os, sys
+
+        # In precedence order: the immutable secret mount, then docker's working file.
+        CANDIDATES = ('/harbor-creds/config.json', os.path.expanduser('~/.docker/config.json'))
+        REGISTRY = 'harbor.bisnow.cloud'
+
+        tried = []
+        for path in CANDIDATES:
+            if not os.path.isfile(path):
+                tried.append(f'{path} (absent)')
+                continue
+            try:
+                entry = json.load(open(path))['auths'][REGISTRY]
+            except (ValueError, KeyError) as exc:
+                tried.append(f'{path} (no {REGISTRY} entry: {exc})')
+                continue
+            # `password` before a login has rewritten it, `auth` after.
+            password = entry.get('password')
+            if not password and entry.get('auth'):
+                password = base64.b64decode(entry['auth']).decode().split(':', 1)[1]
+            if password:
+                print(password)
+                sys.exit(0)
+            tried.append(f'{path} (entry carries neither password nor auth)')
+
+        sys.exit(
+            'Could not resolve the Harbor robot password. Tried:\n  ' + '\n  '.join(tried)
+            + '\nExpected the harbor-registry-creds secret mounted at /harbor-creds, '
+              'or a docker config carrying the harbor.bisnow.cloud auth.'
+        )
+        PY
+        )
+        echo "::add-mask::${HARBOR_PASSWORD}"
+        echo "password=${HARBOR_PASSWORD}" >> $GITHUB_OUTPUT
 
     - name: Login to Harbor
       if: ${{ inputs.only-harbor == 'true' && steps.harbor-creds.outputs.password != '' }}
