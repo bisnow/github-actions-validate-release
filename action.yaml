@@ -109,8 +109,14 @@ runs:
             echo "✅ Tag-release completed. Image $TAG is ready in ECR."
             exit 0
           elif [[ "$status" == "completed" ]]; then
-            echo "❌ Tag-release did not succeed (conclusion: $conclusion). Aborting."
-            exit 1
+            # Deliberately not fatal. This step exists to stop the deploy racing
+            # a tag-release that is still running — not to referee its result.
+            # tag-release promotes into two registries, and a failure in the half
+            # that does not own the deploy artifact (or an unrelated step) leaves
+            # a perfectly good image in ECR. Let the registry check below be the
+            # authority: it asks the question that actually gates a deploy.
+            echo "::warning::tag-release concluded '$conclusion'; checking the registry directly. The image, not the workflow result, decides whether this tag can deploy."
+            exit 0
           fi
 
           echo "Still in progress, retrying in 30s... ($i/40)"
@@ -152,7 +158,20 @@ runs:
       shell: bash
       run: |
         if [ -f /home/runner/.docker/config.json ]; then
-          HARBOR_PASSWORD=$(python3 -c "import json; c=json.load(open('/home/runner/.docker/config.json')); print(c['auths']['harbor.bisnow.cloud']['password'])")
+          # A preceding `docker login` in the same job re-serializes config.json
+          # and strips the plaintext `password`/`username` from every auth entry,
+          # folding them into the base64 `auth` field. So read `password` if it
+          # is there, otherwise decode it back out of `auth`. Reading `password`
+          # unconditionally is a KeyError the moment anything logs in first.
+          HARBOR_PASSWORD=$(python3 - <<'PY'
+        import base64, json, sys
+        e = json.load(open('/home/runner/.docker/config.json'))['auths']['harbor.bisnow.cloud']
+        pw = e.get('password') or (base64.b64decode(e['auth']).decode().split(':', 1)[1] if e.get('auth') else '')
+        if not pw:
+            sys.exit('No Harbor password or auth in docker config for harbor.bisnow.cloud')
+        print(pw)
+        PY
+          )
           echo "::add-mask::${HARBOR_PASSWORD}"
           echo "password=${HARBOR_PASSWORD}" >> $GITHUB_OUTPUT
         else
